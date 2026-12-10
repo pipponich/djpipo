@@ -1,0 +1,853 @@
+// =============================================================
+//  Stock Bar — control de stock de bebidas por sector
+//  App web (PWA) + Firebase (Authentication + Firestore)
+// =============================================================
+import { firebaseConfig, NOMBRE_BAR } from "./firebase-config.js";
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
+import {
+  getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword,
+  signOut, sendPasswordResetEmail, updateProfile, connectAuthEmulator,
+} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
+import {
+  initializeFirestore, persistentLocalCache, persistentMultipleTabManager, memoryLocalCache,
+  connectFirestoreEmulator, collection, doc, onSnapshot, query, orderBy, limit,
+  setDoc, addDoc, updateDoc, deleteDoc, writeBatch, serverTimestamp, increment,
+} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
+
+// ---------- Utilidades ----------
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const round2 = (n) => Math.round(n * 100) / 100;
+const fmt = (n) => round2(n || 0).toLocaleString("es-AR", { maximumFractionDigits: 2 });
+const parseQty = (str) => {
+  const s = String(str ?? "").trim().replace(",", ".");
+  if (s === "") return null;
+  const v = Number(s);
+  if (!Number.isFinite(v) || v < 0 || v >= 100000) return NaN;
+  return round2(v);
+};
+const toDate = (ts) => (ts?.toDate ? ts.toDate() : ts instanceof Date ? ts : null);
+const fmtDate = (ts) => {
+  const d = toDate(ts);
+  return d ? d.toLocaleString("es-AR", { day: "2-digit", month: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit" }) : "…";
+};
+const fmtTime = (ts) => {
+  const d = toDate(ts);
+  return d ? d.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" }) : "pendiente de sincronizar";
+};
+const entryKey = (sid, pid) => `${sid}__${pid}`;
+const norm = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+
+let toastTimer;
+function toast(msg, isErr = false) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = "toast show" + (isErr ? " err" : "");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = "toast"), 2600);
+}
+function errMsg(e) {
+  const code = e?.code || "";
+  const map = {
+    "auth/invalid-credential": "Email o contraseña incorrectos.",
+    "auth/invalid-email": "El email no es válido.",
+    "auth/email-already-in-use": "Ya existe un usuario con ese email.",
+    "auth/weak-password": "La contraseña debe tener al menos 6 caracteres.",
+    "auth/too-many-requests": "Demasiados intentos. Probá en unos minutos.",
+    "auth/network-request-failed": "Sin conexión a internet.",
+    "permission-denied": "No tenés permiso para hacer esto (o el conteo está cerrado).",
+  };
+  return map[code] || e?.message || String(e);
+}
+
+const CATEGORIAS = ["Vodka", "Gin", "Ron", "Whisky", "Tequila", "Fernet", "Aperitivos", "Licores",
+  "Vinos", "Espumantes", "Cervezas", "Gaseosas / Mixers", "Aguas", "Energizantes", "Otros"];
+const SECTORES_INICIALES = ["Barra principal", "Barra VIP", "Depósito", "Cámara / heladeras"];
+
+// ---------- Firebase ----------
+const configured = !String(firebaseConfig.apiKey).includes("PEGAR");
+const useEmu = ["localhost", "127.0.0.1"].includes(location.hostname) && new URLSearchParams(location.search).has("emu");
+let auth, db;
+if (configured || useEmu) {
+  const fbApp = initializeApp(useEmu ? { apiKey: "demo", projectId: "demo-stock", authDomain: "localhost" } : firebaseConfig);
+  auth = getAuth(fbApp);
+  db = initializeFirestore(fbApp, {
+    localCache: useEmu ? memoryLocalCache() : persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+  });
+  if (useEmu) {
+    connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
+    connectFirestoreEmulator(db, "127.0.0.1", 8080);
+  }
+}
+
+// ---------- Estado ----------
+const state = {
+  authUser: null,
+  profile: undefined, // undefined = cargando, null = no existe
+  sectors: [],
+  products: new Map(),
+  counts: new Map(),
+  entries: new Map(), // del conteo abierto en pantalla
+  entriesCid: null,
+  entriesReady: false,
+  users: [],
+  log: [],
+  totalFilter: "",
+  totalHideZero: false,
+  authMode: "login",
+};
+const isStaff = () => ["personal", "encargado"].includes(state.profile?.role);
+const isAdmin = () => state.profile?.role === "encargado";
+const myName = () => state.profile?.name || state.authUser?.email || "?";
+
+let baseUnsubs = [];
+let entriesUnsub = null;
+let routeUnsubs = [];
+const clearUnsubs = (arr) => { arr.forEach((u) => u()); arr.length = 0; };
+
+function listenBase() {
+  clearUnsubs(baseUnsubs);
+  baseUnsubs.push(onSnapshot(query(collection(db, "sectors"), orderBy("order")), (snap) => {
+    state.sectors = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    render();
+  }, onListenErr));
+  baseUnsubs.push(onSnapshot(collection(db, "products"), (snap) => {
+    state.products = new Map(snap.docs.map((d) => [d.id, { id: d.id, ...d.data() }]));
+    render();
+  }, onListenErr));
+  baseUnsubs.push(onSnapshot(query(collection(db, "counts"), orderBy("createdAt", "desc"), limit(60)), (snap) => {
+    state.counts = new Map(snap.docs.map((d) => [d.id, { id: d.id, ...d.data() }]));
+    render();
+  }, onListenErr));
+}
+function onListenErr(e) { console.error(e); toast(errMsg(e), true); }
+
+function listenEntries(cid) {
+  if (state.entriesCid === cid) return;
+  entriesUnsub?.();
+  state.entriesCid = cid;
+  state.entries = new Map();
+  state.entriesReady = false;
+  entriesUnsub = onSnapshot(collection(db, "counts", cid, "entries"), (snap) => {
+    state.entries = new Map(snap.docs.map((d) => [d.id, { id: d.id, ...d.data() }]));
+    state.entriesReady = true;
+    if (currentRoute().name === "sector") patchSector(); else render();
+  }, onListenErr);
+}
+
+// ---------- Auth ----------
+let profileUnsub = null;
+if (auth) {
+  onAuthStateChanged(auth, (user) => {
+    state.authUser = user;
+    profileUnsub?.(); profileUnsub = null;
+    clearUnsubs(baseUnsubs); clearUnsubs(routeUnsubs);
+    entriesUnsub?.(); entriesUnsub = null; state.entriesCid = null;
+    if (!user) { state.profile = undefined; render(); return; }
+    state.profile = undefined;
+    render();
+    let wasStaff = false;
+    profileUnsub = onSnapshot(doc(db, "users", user.uid), async (snap) => {
+      if (!snap.exists()) {
+        state.profile = null;
+        render();
+        try {
+          await setDoc(doc(db, "users", user.uid), {
+            name: user.displayName || user.email.split("@")[0], email: user.email,
+            role: "pendiente", createdAt: serverTimestamp(),
+          });
+        } catch (e) { console.error(e); }
+        return;
+      }
+      state.profile = { id: snap.id, ...snap.data() };
+      const staffNow = isStaff();
+      if (staffNow && !wasStaff) listenBase();
+      if (!staffNow && wasStaff) clearUnsubs(baseUnsubs);
+      wasStaff = staffNow;
+      route();
+    }, onListenErr);
+  });
+}
+
+// ---------- Rutas ----------
+function currentRoute() {
+  const h = location.hash.replace(/^#\/?/, "");
+  const p = h.split("/").filter(Boolean).map(decodeURIComponent);
+  if (p[0] === "c" && p[1]) {
+    if (p[2] === "s" && p[3]) return { name: "sector", cid: p[1], sid: p[3] };
+    if (p[2] === "total") return { name: "total", cid: p[1] };
+    if (p[2] === "log") return { name: "log", cid: p[1] };
+    return { name: "count", cid: p[1] };
+  }
+  if (p[0] === "admin") {
+    if (p[1] === "producto" && p[2]) return { name: "product", pid: p[2] };
+    return { name: "admin", tab: p[1] || "sectores" };
+  }
+  return { name: "home" };
+}
+
+function route() {
+  clearUnsubs(routeUnsubs);
+  const r = currentRoute();
+  if (isStaff()) {
+    if (r.cid) listenEntries(r.cid);
+    if (r.name === "log") {
+      state.log = [];
+      routeUnsubs.push(onSnapshot(query(collection(db, "counts", r.cid, "log"), orderBy("at", "desc"), limit(500)), (snap) => {
+        state.log = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        render();
+      }, onListenErr));
+    }
+    if (isAdmin() && (r.name === "admin" || r.name === "home")) {
+      routeUnsubs.push(onSnapshot(collection(db, "users"), (snap) => {
+        state.users = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
+          .sort((a, b) => (a.role === "pendiente" ? -1 : 0) - (b.role === "pendiente" ? -1 : 0) || norm(a.name).localeCompare(norm(b.name)));
+        render();
+      }, onListenErr));
+    }
+  }
+  render();
+  window.scrollTo(0, 0);
+}
+window.addEventListener("hashchange", route);
+
+// ---------- Render ----------
+const app = $("#app");
+function render() {
+  document.title = NOMBRE_BAR;
+  $("#brand").textContent = NOMBRE_BAR;
+  renderNav();
+  if (!configured && !useEmu) return (app.innerHTML = viewNotConfigured());
+  if (!state.authUser) return (app.innerHTML = viewAuth());
+  if (state.profile === undefined) return (app.innerHTML = `<p class="muted center">Cargando perfil…</p>`);
+  if (!isStaff()) return (app.innerHTML = viewPending());
+  const r = currentRoute();
+  const views = { home: viewHome, count: viewCount, sector: viewSector, total: viewTotal, log: viewLog, admin: viewAdmin, product: viewProduct };
+  // Conservar texto de búsqueda en la vista de sector
+  const search = $("#search")?.value;
+  app.innerHTML = views[r.name](r);
+  if (r.name === "sector") {
+    if (search) { $("#search").value = search; filterSector(); }
+    patchSector();
+  }
+}
+
+function renderNav() {
+  const nav = $("#nav");
+  if (!state.authUser || !isStaff()) {
+    nav.innerHTML = state.authUser ? `<button class="btn sm ghost" data-act="logout">Salir</button>` : "";
+    return;
+  }
+  const pend = state.users.filter((u) => u.role === "pendiente").length;
+  nav.innerHTML = `
+    <a class="btn sm ghost" href="#/">Conteos</a>
+    ${isAdmin() ? `<a class="btn sm ghost" href="#/admin/sectores">Admin${pend ? ` <span class="badge pend">${pend}</span>` : ""}</a>` : ""}
+    <button class="btn sm ghost" data-act="logout" title="${esc(state.authUser.email)}">Salir</button>`;
+}
+
+// ---------- Vistas ----------
+function viewNotConfigured() {
+  return `<div class="card"><h2>Falta configurar Firebase</h2>
+    <p class="muted">Editá el archivo <b>stock/firebase-config.js</b> con los datos de tu proyecto de Firebase.
+    Los pasos están en <b>stock/README.md</b>.</p></div>`;
+}
+
+function viewAuth() {
+  const reg = state.authMode === "register";
+  return `<div class="card" style="max-width:420px;margin:30px auto">
+    <h1>${reg ? "Crear usuario" : "Ingresar"}</h1>
+    <form data-form="${reg ? "register" : "login"}">
+      ${reg ? `<label>Nombre y apellido</label><input name="name" required autocomplete="name">` : ""}
+      <label>Email</label><input name="email" type="email" required autocomplete="email">
+      <label>Contraseña</label><input name="pass" type="password" required minlength="6" autocomplete="${reg ? "new-password" : "current-password"}">
+      <button class="btn primary block" style="margin-top:16px">${reg ? "Crear usuario" : "Ingresar"}</button>
+    </form>
+    <div class="row" style="margin-top:14px">
+      <button class="btn sm ghost" data-act="authmode">${reg ? "Ya tengo usuario" : "Crear usuario nuevo"}</button>
+      <span class="spacer"></span>
+      ${reg ? "" : `<button class="btn sm ghost" data-act="reset">Olvidé mi contraseña</button>`}
+    </div>
+    ${reg ? `<p class="muted small">Tu usuario queda pendiente hasta que el encargado lo apruebe.</p>` : ""}
+  </div>`;
+}
+
+function viewPending() {
+  return `<div class="card center" style="max-width:420px;margin:30px auto">
+    <h2>Usuario pendiente de aprobación</h2>
+    <p class="muted">Hola <b>${esc(myName())}</b>. El encargado tiene que habilitar tu usuario
+    para que puedas cargar conteos. Esta pantalla se actualiza sola.</p>
+  </div>`;
+}
+
+function viewHome() {
+  const counts = [...state.counts.values()];
+  const open = counts.filter((c) => c.status === "abierto");
+  const closed = counts.filter((c) => c.status !== "abierto");
+  const pend = state.users.filter((u) => u.role === "pendiente").length;
+  const card = (c) => `<a class="card link" href="#/c/${c.id}">
+      <div class="row"><b>${esc(c.name)}</b><span class="spacer"></span>
+      <span class="badge ${c.status === "abierto" ? "open" : "closed"}">${c.status === "abierto" ? "Abierto" : "Cerrado"}</span></div>
+      <div class="muted small">Creado ${fmtDate(c.createdAt)} por ${esc(c.createdBy)}${c.closedAt ? ` · cerrado ${fmtDate(c.closedAt)}` : ""}</div>
+    </a>`;
+  return `
+    ${isAdmin() && pend ? `<a class="card link" href="#/admin/usuarios"><span class="badge pend">${pend}</span> usuario(s) esperando aprobación →</a>` : ""}
+    ${isAdmin() && !state.sectors.length ? `<div class="card"><b>Primer paso:</b> cargá los sectores y productos en <a href="#/admin/sectores">Admin</a>.</div>` : ""}
+    <div class="row"><h1>Conteos</h1><span class="spacer"></span>
+      ${isAdmin() ? `<button class="btn primary" data-act="newcount">＋ Nuevo conteo</button>` : ""}</div>
+    ${open.length ? open.map(card).join("") : `<p class="muted">No hay conteos abiertos.${isAdmin() ? "" : " Pedile al encargado que abra uno."}</p>`}
+    ${closed.length ? `<h3 style="margin-top:22px">Anteriores</h3>${closed.map(card).join("")}` : ""}`;
+}
+
+function productsForSector(sid) {
+  const assigned = [...state.products.values()].filter((p) => p.active !== false && (p.sectorIds || []).includes(sid));
+  const ids = new Set(assigned.map((p) => p.id));
+  // Productos con cantidad cargada en este sector aunque ya no estén asignados
+  for (const e of state.entries.values()) {
+    if (e.sectorId === sid && !ids.has(e.productId) && state.products.has(e.productId)) {
+      assigned.push(state.products.get(e.productId)); ids.add(e.productId);
+    }
+  }
+  return assigned;
+}
+function sortProducts(list) {
+  return list.sort((a, b) => norm(a.category).localeCompare(norm(b.category)) || norm(a.name).localeCompare(norm(b.name)));
+}
+function groupByCat(list) {
+  const g = new Map();
+  for (const p of sortProducts(list)) {
+    const c = p.category || "Sin categoría";
+    if (!g.has(c)) g.set(c, []);
+    g.get(c).push(p);
+  }
+  return g;
+}
+
+function countHeader(c, sub) {
+  return `<div class="row" style="margin-bottom:4px">
+      <a href="#/c/${c.id}" class="muted small">← ${esc(c.name)}</a></div>
+    <div class="row"><h1 style="margin:0">${esc(sub)}</h1><span class="spacer"></span>
+      <span class="badge ${c.status === "abierto" ? "open" : "closed"}">${c.status === "abierto" ? "Abierto" : "Cerrado"}</span></div>`;
+}
+
+function viewCount({ cid }) {
+  const c = state.counts.get(cid);
+  if (!c) return `<p class="muted center">Cargando conteo…</p>`;
+  let totalItems = 0, totalDone = 0;
+  const sectorCards = state.sectors.map((s) => {
+    const prods = productsForSector(s.id);
+    const done = prods.filter((p) => state.entries.has(entryKey(s.id, p.id))).length;
+    totalItems += prods.length; totalDone += done;
+    const pct = prods.length ? Math.round((done / prods.length) * 100) : 0;
+    const who = [...new Set([...state.entries.values()].filter((e) => e.sectorId === s.id).map((e) => e.by))];
+    return `<a class="card link" href="#/c/${cid}/s/${s.id}">
+      <div class="row"><b>${esc(s.name)}</b><span class="spacer"></span><span class="muted small">${done}/${prods.length}</span></div>
+      <div class="progress"><div style="width:${pct}%"></div></div>
+      ${who.length ? `<div class="muted small" style="margin-top:6px">Cargado por: ${who.map(esc).join(", ")}</div>` : ""}
+    </a>`;
+  }).join("");
+  return `
+    <div class="row"><h1 style="margin:0">${esc(c.name)}</h1><span class="spacer"></span>
+      <span class="badge ${c.status === "abierto" ? "open" : "closed"}">${c.status === "abierto" ? "Abierto" : "Cerrado"}</span></div>
+    <p class="muted small">Creado ${fmtDate(c.createdAt)} por ${esc(c.createdBy)}${c.closedAt ? ` · Cerrado ${fmtDate(c.closedAt)} por ${esc(c.closedBy)}` : ""}
+      · ${totalDone}/${totalItems} ítems cargados</p>
+    <div class="row" style="margin-bottom:14px">
+      <a class="btn primary" href="#/c/${cid}/total">Σ Stock total</a>
+      <a class="btn" href="#/c/${cid}/log">Registro de cambios</a>
+      ${isAdmin() ? (c.status === "abierto"
+        ? `<button class="btn danger" data-act="closecount" data-cid="${cid}">Cerrar conteo</button>`
+        : `<button class="btn" data-act="reopencount" data-cid="${cid}">Reabrir</button>`) : ""}
+    </div>
+    <h3>Sectores</h3>
+    ${sectorCards || `<p class="muted">No hay sectores cargados.</p>`}`;
+}
+
+function viewSector({ cid, sid }) {
+  const c = state.counts.get(cid);
+  const s = state.sectors.find((x) => x.id === sid);
+  if (!c || !s) return `<p class="muted center">Cargando…</p>`;
+  const editable = c.status === "abierto";
+  const prods = productsForSector(sid);
+  const groups = groupByCat(prods);
+  let rows = "";
+  for (const [cat, list] of groups) {
+    rows += `<div class="cat">${esc(cat)}</div>`;
+    for (const p of list) {
+      const key = entryKey(sid, p.id);
+      rows += `<div class="item" data-key="${key}" data-pid="${p.id}" data-pres="${p.presentation ? 1 : ""}" data-search="${esc(norm(p.name + " " + cat))}">
+        <div class="name"><b>${esc(p.name)}</b><small>${esc(p.presentation || "")}<span class="meta"></span></small></div>
+        <div class="qty">
+          ${editable ? `<button class="btn" data-act="dec" aria-label="Restar 1">−</button>` : ""}
+          <input inputmode="decimal" enterkeyhint="next" placeholder="–" data-qty ${editable ? "" : "disabled"} aria-label="Cantidad ${esc(p.name)}">
+          ${editable ? `<button class="btn" data-act="inc" aria-label="Sumar 1">+</button>` : ""}
+        </div>
+      </div>`;
+    }
+  }
+  const notIn = isAdmin() ? sortProducts([...state.products.values()].filter((p) => p.active !== false && !(p.sectorIds || []).includes(sid))) : [];
+  return `${countHeader(c, s.name)}
+    <p class="muted small">${editable ? "Cargá la cantidad: enteros y decimales (1,5 = botella y media · 0,8 = 80% de una botella). Se guarda al salir del casillero." : "Conteo cerrado: solo lectura."}</p>
+    <input id="search" type="search" placeholder="Buscar producto…" data-input="search" style="margin-bottom:6px">
+    <div id="rows">${rows || `<p class="muted">No hay productos asignados a este sector.</p>`}</div>
+    ${isAdmin() && notIn.length ? `<div class="card" style="margin-top:16px">
+      <label style="margin-top:0">Agregar producto a este sector</label>
+      <div class="row"><select id="addprod" style="flex:1">${notIn.map((p) => `<option value="${p.id}">${esc(p.name)} (${esc(p.category)})</option>`).join("")}</select>
+      <button class="btn" data-act="assignprod" data-sid="${sid}">Agregar</button></div></div>` : ""}
+    ${isAdmin() ? `<p class="small"><a href="#/admin/productos">Crear producto nuevo →</a></p>` : ""}
+    <a class="btn primary fab" href="#/c/${cid}">✓ Listo</a>`;
+}
+
+function patchSector() {
+  const r = currentRoute();
+  if (r.name !== "sector") return;
+  for (const row of $$(".item[data-key]")) {
+    const e = state.entries.get(row.dataset.key);
+    const input = $("input[data-qty]", row);
+    if (document.activeElement !== input) input.value = e ? String(round2(e.qty)).replace(".", ",") : "";
+    row.classList.toggle("done", !!e);
+    $(".meta", row).textContent = e ? `${row.dataset.pres ? " · " : ""}${e.by} ${fmtTime(e.at)}` : "";
+  }
+}
+function filterSector() {
+  const q = norm($("#search")?.value);
+  for (const row of $$(".item[data-key]")) row.style.display = !q || row.dataset.search.includes(q) ? "" : "none";
+  for (const cat of $$(".cat")) {
+    let n = cat.nextElementSibling, any = false;
+    while (n && n.classList.contains("item")) { if (n.style.display !== "none") any = true; n = n.nextElementSibling; }
+    cat.style.display = any ? "" : "none";
+  }
+}
+
+function computeTotals() {
+  // productId -> { sectorId -> qty }
+  const m = new Map();
+  for (const e of state.entries.values()) {
+    if (!m.has(e.productId)) m.set(e.productId, {});
+    const row = m.get(e.productId);
+    row[e.sectorId] = round2((row[e.sectorId] || 0) + (e.qty || 0));
+  }
+  const prods = [...state.products.values()].filter((p) => m.has(p.id) || (p.active !== false && (p.sectorIds || []).length));
+  return { m, prods: sortProducts(prods) };
+}
+
+function viewTotal({ cid }) {
+  const c = state.counts.get(cid);
+  if (!c) return `<p class="muted center">Cargando…</p>`;
+  const { m, prods } = computeTotals();
+  const cats = [...new Set(prods.map((p) => p.category || "Sin categoría"))];
+  const f = state.totalFilter;
+  let body = "", lastCat = null;
+  for (const p of prods) {
+    const cat = p.category || "Sin categoría";
+    if (f && cat !== f) continue;
+    const row = m.get(p.id) || {};
+    const total = round2(Object.values(row).reduce((a, b) => a + b, 0));
+    if (state.totalHideZero && !total) continue;
+    if (cat !== lastCat) { body += `<tr class="catrow"><td colspan="${state.sectors.length + 2}">${esc(cat)}</td></tr>`; lastCat = cat; }
+    body += `<tr><td>${esc(p.name)}${p.presentation ? ` <span class="muted small">${esc(p.presentation)}</span>` : ""}</td>
+      <td class="total">${fmt(total)}</td>
+      ${state.sectors.map((s) => {
+        const v = row[s.id];
+        return `<td class="${v ? "" : "zero"}">${v === undefined ? "–" : fmt(v)}</td>`;
+      }).join("")}</tr>`;
+  }
+  return `${countHeader(c, "Stock total")}
+    <p class="muted small">Suma de todos los sectores. Se actualiza en vivo mientras se cuenta.</p>
+    <div class="row" style="margin-bottom:10px">
+      <select data-change="totalfilter" style="flex:1;min-width:160px">
+        <option value="">Todas las categorías</option>
+        ${cats.map((x) => `<option ${x === f ? "selected" : ""}>${esc(x)}</option>`).join("")}
+      </select>
+      <label class="row" style="margin:0;color:var(--text)"><input type="checkbox" data-change="hidezero" style="width:auto" ${state.totalHideZero ? "checked" : ""}> Ocultar en cero</label>
+      <button class="btn" data-act="csvtotal" data-cid="${cid}">⬇ Exportar CSV</button>
+    </div>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Producto</th><th class="total">Total</th>${state.sectors.map((s) => `<th>${esc(s.name)}</th>`).join("")}</tr></thead>
+      <tbody>${body || `<tr><td colspan="${state.sectors.length + 2}" class="muted">Sin datos.</td></tr>`}</tbody>
+    </table></div>
+    <p class="muted small">Deslizá la tabla hacia el costado para ver el detalle por sector.</p>`;
+}
+
+function viewLog({ cid }) {
+  const c = state.counts.get(cid);
+  if (!c) return `<p class="muted center">Cargando…</p>`;
+  const sName = (id) => state.sectors.find((s) => s.id === id)?.name || "(sector borrado)";
+  const pName = (id) => state.products.get(id)?.name || "(producto borrado)";
+  const rows = state.log.map((l) => {
+    const what = l.action === "inc" ? `${l.value > 0 ? "+" : ""}${fmt(l.value)}` : l.action === "delete" ? "borrado" : `= ${fmt(l.value)}`;
+    return `<div class="list-row"><div class="grow"><b>${esc(pName(l.productId))}</b> · ${esc(sName(l.sectorId))}<br>
+      <span class="muted">${fmtDate(l.at)} · ${esc(l.by)}</span></div>
+      <div style="text-align:right">${what}${l.prev !== null && l.prev !== undefined ? `<br><span class="muted small">antes: ${fmt(l.prev)}</span>` : ""}</div></div>`;
+  }).join("");
+  return `${countHeader(c, "Registro de cambios")}
+    <p class="muted small">Cada carga queda registrada con usuario, fecha y hora. Este registro no se puede modificar ni borrar.</p>
+    <div class="row" style="margin-bottom:10px"><button class="btn" data-act="csvlog" data-cid="${cid}">⬇ Exportar CSV</button></div>
+    <div class="card log">${rows || `<p class="muted">Sin cambios registrados.</p>`}</div>`;
+}
+
+function adminTabs(tab) {
+  const pend = state.users.filter((u) => u.role === "pendiente").length;
+  const t = (id, label) => `<a href="#/admin/${id}" class="${tab === id ? "active" : ""}">${label}</a>`;
+  return `<div class="tabs">${t("sectores", "Sectores")}${t("productos", "Productos")}${t("usuarios", `Usuarios${pend ? ` (${pend})` : ""}`)}</div>`;
+}
+
+function viewAdmin({ tab }) {
+  if (!isAdmin()) return `<p class="muted">Solo el encargado puede ver esta sección.</p>`;
+  if (tab === "productos") return adminTabs(tab) + viewAdminProducts();
+  if (tab === "usuarios") return adminTabs(tab) + viewAdminUsers();
+  return adminTabs("sectores") + viewAdminSectors();
+}
+
+function viewAdminSectors() {
+  const list = state.sectors.map((s, i) => {
+    const n = [...state.products.values()].filter((p) => (p.sectorIds || []).includes(s.id)).length;
+    return `<div class="list-row"><div class="grow"><b>${esc(s.name)}</b><br><span class="muted small">${n} producto(s)</span></div>
+      <button class="btn sm" data-act="sectorup" data-i="${i}" ${i === 0 ? "disabled" : ""} aria-label="Subir">↑</button>
+      <button class="btn sm" data-act="sectordown" data-i="${i}" ${i === state.sectors.length - 1 ? "disabled" : ""} aria-label="Bajar">↓</button>
+      <button class="btn sm" data-act="sectorrename" data-id="${s.id}">Renombrar</button>
+      <button class="btn sm danger" data-act="sectordel" data-id="${s.id}" aria-label="Borrar">✕</button></div>`;
+  }).join("");
+  return `<div class="card">
+      <h2>Puntos de almacenamiento</h2>
+      ${list || `<p class="muted">Todavía no hay sectores.</p>
+        <button class="btn primary" data-act="seedsectors">Crear: ${SECTORES_INICIALES.join(", ")}</button>`}
+    </div>
+    <div class="card"><form data-form="addsector" class="row">
+      <input name="name" placeholder="Nombre del sector nuevo" required style="flex:1">
+      <button class="btn primary">Agregar</button></form></div>`;
+}
+
+function sectorChecks(selected = [], name = "sector") {
+  return `<div class="checks">${state.sectors.map((s) =>
+    `<label><input type="checkbox" name="${name}" value="${s.id}" ${selected.includes(s.id) ? "checked" : ""}> ${esc(s.name)}</label>`).join("")}</div>`;
+}
+
+function viewAdminProducts() {
+  const groups = groupByCat([...state.products.values()]);
+  let list = "";
+  for (const [cat, ps] of groups) {
+    list += `<div class="cat">${esc(cat)}</div>`;
+    list += ps.map((p) => {
+      const secs = (p.sectorIds || []).map((id) => state.sectors.find((s) => s.id === id)?.name).filter(Boolean);
+      return `<a class="item" href="#/admin/producto/${p.id}" style="color:var(--text)" data-search="${esc(norm(p.name + " " + cat))}">
+        <div class="name"><b>${esc(p.name)} ${p.active === false ? `<span class="badge">inactivo</span>` : ""}</b>
+        <small>${esc(p.presentation || "")}${p.presentation ? " · " : ""}${secs.length ? esc(secs.join(", ")) : "sin sector asignado"}</small></div><span class="muted">›</span></a>`;
+    }).join("");
+  }
+  return `<div class="card">
+      <h2>Agregar productos</h2>
+      <form data-form="addproducts">
+        <label>Uno por renglón: <b>Nombre ; Categoría ; Presentación</b> (la presentación es opcional)</label>
+        <textarea name="lines" rows="5" required placeholder="Absolut ; Vodka ; 750 ml&#10;Fernet Branca ; Fernet ; 1 L&#10;Quilmes lata ; Cervezas ; 473 ml"></textarea>
+        <label>Asignar a los sectores</label>
+        ${state.sectors.length ? sectorChecks([]) : `<p class="muted small">Primero creá los sectores.</p>`}
+        <button class="btn primary" style="margin-top:12px">Agregar</button>
+      </form>
+      <p class="muted small">Categorías sugeridas: ${CATEGORIAS.join(", ")}.</p>
+    </div>
+    <h2>Productos (${state.products.size})</h2>
+    <input type="search" placeholder="Buscar…" data-input="searchprod" style="margin-bottom:8px">
+    <div id="prodlist">${list || `<p class="muted">Todavía no hay productos.</p>`}</div>`;
+}
+
+function viewProduct({ pid }) {
+  if (!isAdmin()) return `<p class="muted">Solo el encargado puede ver esta sección.</p>`;
+  const p = state.products.get(pid);
+  if (!p) return `<p class="muted center">Cargando…</p>`;
+  return `<a href="#/admin/productos" class="muted small">← Productos</a>
+    <div class="card" style="margin-top:8px"><h2>Editar producto</h2>
+    <form data-form="editproduct" data-pid="${pid}">
+      <label>Nombre</label><input name="name" value="${esc(p.name)}" required>
+      <label>Categoría</label><input name="category" value="${esc(p.category)}" list="cats" required>
+      <datalist id="cats">${CATEGORIAS.map((c) => `<option value="${esc(c)}">`).join("")}</datalist>
+      <label>Presentación</label><input name="presentation" value="${esc(p.presentation || "")}" placeholder="750 ml, lata 473 ml, caja x6…">
+      <label>Se guarda en</label>${sectorChecks(p.sectorIds || [])}
+      <label class="row" style="color:var(--text)"><input type="checkbox" name="active" style="width:auto" ${p.active !== false ? "checked" : ""}> Activo (aparece para contar)</label>
+      <div class="row" style="margin-top:14px">
+        <button class="btn primary">Guardar</button><span class="spacer"></span>
+        <button type="button" class="btn danger" data-act="delproduct" data-pid="${pid}">Borrar</button>
+      </div>
+    </form></div>`;
+}
+
+function viewAdminUsers() {
+  const roles = { pendiente: "Pendiente", personal: "Personal", encargado: "Encargado" };
+  const list = state.users.map((u) => `<div class="list-row"><div class="grow">
+      <b>${esc(u.name)}</b> ${u.role === "pendiente" ? `<span class="badge pend">pendiente</span>` : ""}<br>
+      <span class="muted small">${esc(u.email)}</span></div>
+      <select data-change="role" data-uid="${u.id}" style="width:auto" ${u.id === state.authUser.uid ? "disabled" : ""}>
+        ${Object.entries(roles).map(([k, v]) => `<option value="${k}" ${u.role === k ? "selected" : ""}>${v}</option>`).join("")}
+      </select></div>`).join("");
+  return `<div class="card"><h2>Usuarios</h2>
+    <p class="muted small"><b>Personal</b>: carga cantidades y ve totales. <b>Encargado</b>: además administra sectores, productos, usuarios y abre/cierra conteos.
+    Para sumar a alguien: que entre al link y toque "Crear usuario nuevo"; después lo habilitás acá.</p>
+    ${list || `<p class="muted">Cargando…</p>`}</div>`;
+}
+
+// ---------- Acciones ----------
+function saveEntry(cid, sid, pid, mode, value) {
+  const key = entryKey(sid, pid);
+  const prevEntry = state.entries.get(key);
+  const prev = prevEntry ? round2(prevEntry.qty) : null;
+  const uid = state.authUser.uid, by = myName();
+  const ref = doc(db, "counts", cid, "entries", key);
+  const batch = writeBatch(db);
+  if (mode === "inc" && prev !== null && prev + value < 0) { mode = "set"; value = 0; }
+  if (mode === "inc" && prev === null) { mode = "set"; value = Math.max(0, value); }
+  batch.set(ref, {
+    sectorId: sid, productId: pid, uid, by, at: serverTimestamp(),
+    qty: mode === "inc" ? increment(value) : value,
+  }, { merge: true });
+  batch.set(doc(collection(db, "counts", cid, "log")), {
+    sectorId: sid, productId: pid, action: mode, value, prev, uid, by, at: serverTimestamp(),
+  });
+  // No esperamos al servidor: funciona sin señal y se sincroniza al volver la conexión.
+  batch.commit().catch((e) => { console.error(e); toast(errMsg(e), true); });
+}
+
+function downloadCSV(name, rows) {
+  const csv = "﻿" + rows.map((r) => r.map((v) => {
+    const s = typeof v === "number" ? String(round2(v)).replace(".", ",") : String(v ?? "");
+    return /[;"\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }).join(";")).join("\r\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+  a.download = name.replace(/[\\/:*?"<>|]/g, "-") + ".csv";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+async function guard(fn) {
+  try { await fn(); } catch (e) { console.error(e); toast(errMsg(e), true); }
+}
+
+const actions = {
+  logout: () => signOut(auth),
+  authmode: () => { state.authMode = state.authMode === "login" ? "register" : "login"; render(); },
+  reset: () => guard(async () => {
+    const email = $("input[name=email]")?.value || prompt("Tu email:");
+    if (!email) return;
+    await sendPasswordResetEmail(auth, email);
+    toast("Te enviamos un email para cambiar la contraseña.");
+  }),
+  newcount: () => guard(async () => {
+    const def = "Conteo " + new Date().toLocaleDateString("es-AR");
+    const name = prompt("Nombre del conteo:", def);
+    if (!name) return;
+    const ref = await addDoc(collection(db, "counts"), {
+      name: name.trim(), status: "abierto", createdAt: serverTimestamp(), createdBy: myName(), createdUid: state.authUser.uid,
+    });
+    location.hash = `#/c/${ref.id}`;
+  }),
+  closecount: (el) => guard(async () => {
+    if (!confirm("¿Cerrar el conteo? Nadie podrá modificar cantidades (el encargado puede reabrirlo).")) return;
+    await updateDoc(doc(db, "counts", el.dataset.cid), { status: "cerrado", closedAt: serverTimestamp(), closedBy: myName() });
+    toast("Conteo cerrado");
+  }),
+  reopencount: (el) => guard(async () => {
+    if (!confirm("¿Reabrir el conteo para modificarlo?")) return;
+    await updateDoc(doc(db, "counts", el.dataset.cid), { status: "abierto", reopenedAt: serverTimestamp(), reopenedBy: myName() });
+  }),
+  inc: (el) => qtyButton(el, 1),
+  dec: (el) => qtyButton(el, -1),
+  assignprod: (el) => guard(async () => {
+    const pid = $("#addprod").value;
+    const p = state.products.get(pid);
+    await updateDoc(doc(db, "products", pid), { sectorIds: [...new Set([...(p.sectorIds || []), el.dataset.sid])] });
+    toast(`${p.name} agregado al sector`);
+  }),
+  csvtotal: (el) => {
+    const c = state.counts.get(el.dataset.cid);
+    const { m, prods } = computeTotals();
+    const rows = [["Producto", "Categoría", "Presentación", "Total", ...state.sectors.map((s) => s.name)]];
+    for (const p of prods) {
+      const r = m.get(p.id) || {};
+      rows.push([p.name, p.category, p.presentation || "", round2(Object.values(r).reduce((a, b) => a + b, 0)),
+        ...state.sectors.map((s) => r[s.id] ?? "")]);
+    }
+    downloadCSV(`${c.name} - total`, rows);
+  },
+  csvlog: (el) => {
+    const c = state.counts.get(el.dataset.cid);
+    const rows = [["Fecha y hora", "Usuario", "Sector", "Producto", "Acción", "Valor", "Valor anterior"]];
+    for (const l of [...state.log].reverse()) {
+      rows.push([fmtDate(l.at), l.by, state.sectors.find((s) => s.id === l.sectorId)?.name || l.sectorId,
+        state.products.get(l.productId)?.name || l.productId, l.action === "inc" ? "suma/resta" : "carga", l.value, l.prev ?? ""]);
+    }
+    downloadCSV(`${c.name} - registro`, rows);
+  },
+  seedsectors: () => guard(async () => {
+    const b = writeBatch(db);
+    SECTORES_INICIALES.forEach((name, i) => b.set(doc(collection(db, "sectors")), { name, order: i }));
+    await b.commit();
+  }),
+  sectorup: (el) => swapSectors(+el.dataset.i, +el.dataset.i - 1),
+  sectordown: (el) => swapSectors(+el.dataset.i, +el.dataset.i + 1),
+  sectorrename: (el) => guard(async () => {
+    const s = state.sectors.find((x) => x.id === el.dataset.id);
+    const name = prompt("Nuevo nombre:", s.name);
+    if (name && name.trim()) await updateDoc(doc(db, "sectors", s.id), { name: name.trim() });
+  }),
+  sectordel: (el) => guard(async () => {
+    const s = state.sectors.find((x) => x.id === el.dataset.id);
+    if (!confirm(`¿Borrar el sector "${s.name}"? Las cantidades ya cargadas en conteos anteriores quedan en el registro.`)) return;
+    const b = writeBatch(db);
+    b.delete(doc(db, "sectors", s.id));
+    for (const p of state.products.values()) {
+      if ((p.sectorIds || []).includes(s.id)) b.update(doc(db, "products", p.id), { sectorIds: p.sectorIds.filter((x) => x !== s.id) });
+    }
+    await b.commit();
+  }),
+  delproduct: (el) => guard(async () => {
+    const p = state.products.get(el.dataset.pid);
+    if (!confirm(`¿Borrar "${p.name}"? Si solo dejó de usarse, mejor desmarcá "Activo".`)) return;
+    await deleteDoc(doc(db, "products", p.id));
+    location.hash = "#/admin/productos";
+  }),
+};
+
+function swapSectors(i, j) {
+  const a = state.sectors[i], b = state.sectors[j];
+  if (!a || !b) return;
+  guard(async () => {
+    const batch = writeBatch(db);
+    batch.update(doc(db, "sectors", a.id), { order: j });
+    batch.update(doc(db, "sectors", b.id), { order: i });
+    // normaliza el resto por si hay órdenes repetidos
+    state.sectors.forEach((s, k) => { if (k !== i && k !== j && s.order !== k) batch.update(doc(db, "sectors", s.id), { order: k }); });
+    await batch.commit();
+  });
+}
+
+function qtyButton(el, delta) {
+  const row = el.closest(".item");
+  const r = currentRoute();
+  const input = $("input[data-qty]", row);
+  const cur = parseQty(input.value) || 0;
+  const next = round2(Math.max(0, cur + delta));
+  input.value = String(next).replace(".", ",");
+  saveEntry(r.cid, r.sid, row.dataset.pid, "inc", delta);
+}
+
+const forms = {
+  login: async (f) => {
+    await signInWithEmailAndPassword(auth, f.email.value.trim(), f.pass.value);
+  },
+  register: async (f) => {
+    const name = f.name.value.trim();
+    const cred = await createUserWithEmailAndPassword(auth, f.email.value.trim(), f.pass.value);
+    await updateProfile(cred.user, { displayName: name });
+    await setDoc(doc(db, "users", cred.user.uid), { name, email: cred.user.email, role: "pendiente", createdAt: serverTimestamp() });
+    state.authMode = "login";
+  },
+  addsector: async (f) => {
+    const name = f.name.value.trim();
+    if (!name) return;
+    const order = state.sectors.length ? Math.max(...state.sectors.map((s) => s.order || 0)) + 1 : 0;
+    await addDoc(collection(db, "sectors"), { name, order });
+    f.reset();
+  },
+  addproducts: async (f) => {
+    const sectorIds = $$("input[name=sector]:checked", f).map((x) => x.value);
+    const lines = f.lines.value.split("\n").map((l) => l.trim()).filter(Boolean);
+    const existing = new Set([...state.products.values()].map((p) => norm(p.name + "|" + (p.presentation || ""))));
+    const b = writeBatch(db);
+    let n = 0, dup = 0;
+    for (const line of lines) {
+      const [name, category, presentation] = line.split(/[;\t]/).map((x) => (x || "").trim());
+      if (!name) continue;
+      if (existing.has(norm(name + "|" + (presentation || "")))) { dup++; continue; }
+      existing.add(norm(name + "|" + (presentation || "")));
+      b.set(doc(collection(db, "products")), { name, category: category || "Otros", presentation: presentation || "", sectorIds, active: true });
+      n++;
+    }
+    if (!n) { toast(dup ? "Esos productos ya existen" : "Nada para agregar", true); return; }
+    await b.commit();
+    f.reset();
+    toast(`${n} producto(s) agregado(s)${dup ? ` · ${dup} repetido(s) omitido(s)` : ""}`);
+  },
+  editproduct: async (f) => {
+    await updateDoc(doc(db, "products", f.dataset.pid), {
+      name: f.name.value.trim(), category: f.category.value.trim(), presentation: f.presentation.value.trim(),
+      sectorIds: $$("input[name=sector]:checked", f).map((x) => x.value), active: f.active.checked,
+    });
+    toast("Guardado");
+    location.hash = "#/admin/productos";
+  },
+};
+
+// Delegación de eventos
+app.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-act]");
+  if (el && actions[el.dataset.act]) { e.preventDefault(); actions[el.dataset.act](el, e); }
+});
+$("#nav").addEventListener("click", (e) => {
+  const el = e.target.closest("[data-act]");
+  if (el && actions[el.dataset.act]) { e.preventDefault(); actions[el.dataset.act](el, e); }
+});
+app.addEventListener("submit", (e) => {
+  const f = e.target.closest("form[data-form]");
+  if (!f) return;
+  e.preventDefault();
+  const btn = $("button:not([type=button])", f);
+  if (btn) btn.disabled = true;
+  guard(() => forms[f.dataset.form](f)).finally(() => { if (btn) btn.disabled = false; });
+});
+app.addEventListener("change", (e) => {
+  const el = e.target;
+  if (el.matches("input[data-qty]")) {
+    const row = el.closest(".item");
+    const r = currentRoute();
+    const v = parseQty(el.value);
+    const prev = state.entries.get(row.dataset.key);
+    if (v === null) { el.value = prev ? String(round2(prev.qty)).replace(".", ",") : ""; return; }
+    if (Number.isNaN(v)) { toast("Cantidad no válida. Ej: 2 · 1,5 · 0,8", true); el.value = prev ? String(round2(prev.qty)).replace(".", ",") : ""; return; }
+    if (prev && round2(prev.qty) === v) return;
+    saveEntry(r.cid, r.sid, row.dataset.pid, "set", v);
+    return;
+  }
+  if (el.dataset.change === "totalfilter") { state.totalFilter = el.value; render(); }
+  if (el.dataset.change === "hidezero") { state.totalHideZero = el.checked; render(); }
+  if (el.dataset.change === "role") {
+    const u = state.users.find((x) => x.id === el.dataset.uid);
+    guard(async () => {
+      await updateDoc(doc(db, "users", el.dataset.uid), { role: el.value });
+      toast(`${u?.name}: ${el.value}`);
+    });
+  }
+});
+app.addEventListener("input", (e) => {
+  if (e.target.dataset.input === "search") filterSector();
+  if (e.target.dataset.input === "searchprod") {
+    const q = norm(e.target.value);
+    for (const row of $$("#prodlist .item")) row.style.display = !q || row.dataset.search.includes(q) ? "" : "none";
+  }
+});
+app.addEventListener("keydown", (e) => {
+  // Enter en una cantidad: guarda y pasa al siguiente producto visible
+  if (e.key === "Enter" && e.target.matches("input[data-qty]")) {
+    e.preventDefault();
+    const inputs = $$("input[data-qty]").filter((i) => i.closest(".item").style.display !== "none");
+    const next = inputs[inputs.indexOf(e.target) + 1];
+    e.target.blur(); // al salir del casillero se dispara "change" y se guarda
+    if (next) next.focus();
+  }
+});
+app.addEventListener("focusin", (e) => { if (e.target.matches("input[data-qty]")) e.target.select(); });
+
+// Indicador de conexión
+function updateNet() {
+  const n = $("#net");
+  n.classList.toggle("off", !navigator.onLine);
+  n.title = navigator.onLine ? "En línea" : "Sin conexión: los cambios se guardan y se sincronizan al volver la señal";
+  if (!navigator.onLine) toast("Sin conexión: seguí cargando, se sincroniza al volver la señal");
+}
+window.addEventListener("online", updateNet);
+window.addEventListener("offline", updateNet);
+updateNet();
+
+// PWA
+if ("serviceWorker" in navigator && !useEmu) navigator.serviceWorker.register("sw.js").catch(() => {});
+
+render();
