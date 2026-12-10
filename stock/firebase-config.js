@@ -7,13 +7,13 @@
 //  de Firestore (archivo firestore.rules).
 // ============================================================
 export const firebaseConfig = {
-  apiKey: "PEGAR_AQUI",
-  authDomain: "PEGAR_AQUI.firebaseapp.com",
-  projectId: "PEGAR_AQUI",
-  storageBucket: "PEGAR_AQUI.appspot.com",
-  messagingSenderId: "PEGAR_AQUI",
-  appId: "PEGAR_AQUI",
+  apiKey: "AIzaSyBCYOA7-l1fX5kb4dvWDJwa6Fr-CwEJrg0",
+  authDomain: "stock-berlin.firebaseapp.com",
+  projectId: "stock-berlin",
+  storageBucket: "stock-berlin.firebasestorage.app",
+  messagingSenderId: "884686885802",
+  appId: "1:884686885802:web:630273ca7253b3c524d1d3",
 };
 
 // Nombre que se muestra en la app
-export const NOMBRE_BAR = "Stock Bar";
+export const NOMBRE_BAR = "Stock Berlín";
