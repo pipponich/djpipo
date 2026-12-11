@@ -183,6 +183,7 @@ function currentRoute() {
   }
   if (p[0] === "admin") {
     if (p[1] === "producto" && p[2]) return { name: "product", pid: p[2] };
+    if (p[1] === "sector" && p[2]) return { name: "sectoredit", sid: p[2], back: p[3] || "" };
     return { name: "admin", tab: p[1] || "sectores" };
   }
   return { name: "home" };
@@ -191,6 +192,7 @@ function currentRoute() {
 function route() {
   clearUnsubs(routeUnsubs);
   const r = currentRoute();
+  if (r.name !== "sectoredit") state.sectorEdit = null;
   if (isStaff()) {
     if (r.cid) listenEntries(r.cid);
     if (r.name === "log") {
@@ -224,10 +226,11 @@ function render() {
   if (state.profile === undefined) return (app.innerHTML = `<p class="muted center">Cargando perfil…</p>`);
   if (!isStaff()) return (app.innerHTML = viewPending());
   const r = currentRoute();
-  const views = { home: viewHome, count: viewCount, sector: viewSector, total: viewTotal, log: viewLog, admin: viewAdmin, product: viewProduct };
+  const views = { home: viewHome, count: viewCount, sector: viewSector, total: viewTotal, log: viewLog, admin: viewAdmin, product: viewProduct, sectoredit: viewSectorEdit };
   // Conservar texto de búsqueda en la vista de sector
   const search = $("#search")?.value;
   app.innerHTML = views[r.name](r);
+  if (r.name === "sectoredit" && state.sectorEdit) { secRefresh(); secFilter(); }
   if (r.name === "sector") {
     if (search) { $("#search").value = search; filterSector(); }
     patchSector();
@@ -385,16 +388,13 @@ function viewSector({ cid, sid }) {
       </div>`;
     }
   }
-  const notIn = isAdmin() ? sortProducts([...state.products.values()].filter((p) => p.active !== false && !(p.sectorIds || []).includes(sid))) : [];
   return `${countHeader(c, s.name)}
     <p class="muted small">${editable ? "Cargá la cantidad: enteros y decimales (1,5 = botella y media · 0,8 = 80% de una botella). Se guarda al salir del casillero." : "Conteo cerrado: solo lectura."}</p>
     <input id="search" type="search" placeholder="Buscar producto…" data-input="search" style="margin-bottom:6px">
     <div id="rows">${rows || `<p class="muted">No hay productos asignados a este sector.</p>`}</div>
-    ${isAdmin() && notIn.length ? `<div class="card" style="margin-top:16px">
-      <label style="margin-top:0">Agregar producto a este sector</label>
-      <div class="row"><select id="addprod" style="flex:1">${notIn.map((p) => `<option value="${p.id}">${esc(p.name)} (${esc(p.category)})</option>`).join("")}</select>
-      <button class="btn" data-act="assignprod" data-sid="${sid}">Agregar</button></div></div>` : ""}
-    ${isAdmin() ? `<p class="small"><a href="#/admin/productos">Crear producto nuevo →</a></p>` : ""}
+    ${isAdmin() ? `<div class="row" style="margin-top:16px">
+      <a class="btn" href="#/admin/sector/${sid}/${cid}">Elegir productos de este sector</a>
+      <a class="btn ghost" href="#/admin/productos">Crear producto nuevo</a></div>` : ""}
     <a class="btn primary fab" href="#/c/${cid}">✓ Listo</a>`;
 }
 
@@ -502,7 +502,7 @@ function viewAdmin({ tab }) {
 function viewAdminSectors() {
   const list = state.sectors.map((s, i) => {
     const n = [...state.products.values()].filter((p) => (p.sectorIds || []).includes(s.id)).length;
-    return `<div class="list-row"><div class="grow"><b>${esc(s.name)}</b><br><span class="muted small">${n} producto(s)</span></div>
+    return `<div class="list-row"><a class="grow" href="#/admin/sector/${s.id}" style="color:var(--text)"><b>${esc(s.name)}</b><br><span class="small" style="color:var(--accent)">${n} producto(s) · elegir ›</span></a>
       <button class="btn sm" data-act="sectorup" data-i="${i}" ${i === 0 ? "disabled" : ""} aria-label="Subir">↑</button>
       <button class="btn sm" data-act="sectordown" data-i="${i}" ${i === state.sectors.length - 1 ? "disabled" : ""} aria-label="Bajar">↓</button>
       <button class="btn sm" data-act="sectorrename" data-id="${s.id}">Renombrar</button>
@@ -510,12 +510,76 @@ function viewAdminSectors() {
   }).join("");
   return `<div class="card">
       <h2>Puntos de almacenamiento</h2>
+      <p class="muted small">Tocá un sector para elegir qué productos se guardan ahí.</p>
       ${list || `<p class="muted">Todavía no hay sectores.</p>
         <button class="btn primary" data-act="seedsectors">Crear: ${SECTORES_INICIALES.join(", ")}</button>`}
     </div>
     <div class="card"><form data-form="addsector" class="row">
       <input name="name" placeholder="Nombre del sector nuevo" required style="flex:1">
       <button class="btn primary">Agregar</button></form></div>`;
+}
+
+// Elegir qué productos se guardan en un sector (casillas)
+function sectorEditState(sid) {
+  const se = state.sectorEdit;
+  if (se && se.sid === sid && se.ready) return se;
+  const ready = state.products.size > 0;
+  state.sectorEdit = {
+    sid, ready, q: "",
+    sel: new Set([...state.products.values()].filter((p) => (p.sectorIds || []).includes(sid)).map((p) => p.id)),
+  };
+  return state.sectorEdit;
+}
+function sectorEditChanges() {
+  const se = state.sectorEdit;
+  if (!se) return [];
+  return [...state.products.values()].filter((p) => se.sel.has(p.id) !== (p.sectorIds || []).includes(se.sid));
+}
+function viewSectorEdit({ sid, back }) {
+  if (!isAdmin()) return `<p class="muted">Solo el encargado puede ver esta sección.</p>`;
+  const s = state.sectors.find((x) => x.id === sid);
+  if (!s) return `<p class="muted center">Cargando…</p>`;
+  const se = sectorEditState(sid);
+  const backHref = back ? `#/c/${back}/s/${sid}` : "#/admin/sectores";
+  let list = "";
+  for (const [cat, ps] of groupByCat([...state.products.values()])) {
+    const all = ps.every((p) => se.sel.has(p.id));
+    list += `<div class="cat row secgroup" style="margin-top:16px"><label class="row" style="margin:0;color:var(--muted)">
+      <input type="checkbox" data-change="seccat" data-cat="${esc(cat)}" style="width:auto" ${all ? "checked" : ""}> ${esc(cat)}</label></div>`;
+    list += ps.map((p) => `<label class="item secitem" data-cat="${esc(cat)}" data-search="${esc(norm(p.name + " " + cat))}" style="margin:0 0 6px;cursor:pointer">
+      <input type="checkbox" data-change="secprod" value="${p.id}" style="width:22px;height:22px" ${se.sel.has(p.id) ? "checked" : ""}>
+      <span class="name"><b>${esc(p.name)} ${p.active === false ? `<span class="badge">inactivo</span>` : ""}</b><small>${esc(p.presentation || "")}</small></span></label>`).join("");
+  }
+  return `<a href="${backHref}" class="muted small">← Volver</a>
+    <h1 style="margin-top:8px">¿Qué se guarda en ${esc(s.name)}?</h1>
+    <p class="muted small">Tildá los productos que se guardan en este sector. Los que destildes dejan de aparecer para contar acá,
+      pero siguen en los demás sectores. Tocá el nombre de una categoría para tildar o destildar toda la categoría.</p>
+    <div class="row" style="margin-bottom:8px">
+      <button class="btn sm" data-act="secall">Tildar todos</button>
+      <button class="btn sm" data-act="secnone">Destildar todos</button>
+    </div>
+    <input type="search" placeholder="Buscar…" data-input="searchsec" value="${esc(se.q)}" style="margin-bottom:6px">
+    <div id="seclist">${list || `<p class="muted">Todavía no hay productos.</p>`}</div>
+    <button class="btn primary fab" data-act="secsave" data-back="${esc(backHref)}" id="secsave">Guardar</button>`;
+}
+function secRefresh() {
+  const n = sectorEditChanges().length;
+  const b = $("#secsave");
+  if (b) b.textContent = n ? `Guardar (${n} cambio${n > 1 ? "s" : ""})` : "Guardar";
+  const se = state.sectorEdit;
+  for (const i of $$("input[data-change=secprod]")) i.checked = se.sel.has(i.value);
+  for (const g of $$("input[data-change=seccat]")) {
+    const items = $$(`.secitem[data-cat="${CSS.escape(g.dataset.cat)}"] input`);
+    g.checked = items.length > 0 && items.every((i) => i.checked);
+  }
+}
+function secFilter() {
+  const q = norm(state.sectorEdit?.q);
+  for (const row of $$(".secitem")) row.style.display = !q || row.dataset.search.includes(q) ? "" : "none";
+  for (const g of $$(".secgroup")) {
+    const cat = $("input", g).dataset.cat;
+    g.style.display = $$(`.secitem[data-cat="${CSS.escape(cat)}"]`).some((r) => r.style.display !== "none") ? "" : "none";
+  }
 }
 
 function sectorChecks(selected = [], name = "sector") {
@@ -651,12 +715,6 @@ const actions = {
   }),
   inc: (el) => qtyButton(el, 1),
   dec: (el) => qtyButton(el, -1),
-  assignprod: (el) => guard(async () => {
-    const pid = $("#addprod").value;
-    const p = state.products.get(pid);
-    await updateDoc(doc(db, "products", pid), { sectorIds: [...new Set([...(p.sectorIds || []), el.dataset.sid])] });
-    toast(`${p.name} agregado al sector`);
-  }),
   csvtotal: (el) => {
     const c = state.counts.get(el.dataset.cid);
     const { m, prods } = computeTotals();
@@ -677,6 +735,24 @@ const actions = {
     }
     downloadCSV(`${c.name} - registro`, rows);
   },
+  secall: () => { for (const r of $$(".secitem")) if (r.style.display !== "none") state.sectorEdit.sel.add($("input", r).value); secRefresh(); },
+  secnone: () => { for (const r of $$(".secitem")) if (r.style.display !== "none") state.sectorEdit.sel.delete($("input", r).value); secRefresh(); },
+  secsave: (el) => guard(async () => {
+    const se = state.sectorEdit;
+    const changes = sectorEditChanges();
+    for (let i = 0; i < changes.length; i += 400) {
+      const b = writeBatch(db);
+      for (const p of changes.slice(i, i + 400)) {
+        const ids = new Set(p.sectorIds || []);
+        if (se.sel.has(p.id)) ids.add(se.sid); else ids.delete(se.sid);
+        b.update(doc(db, "products", p.id), { sectorIds: [...ids] });
+      }
+      await b.commit();
+    }
+    toast(changes.length ? `${changes.length} cambio(s) guardado(s)` : "Sin cambios");
+    state.sectorEdit = null;
+    location.hash = el.dataset.back;
+  }),
   seedsectors: () => guard(async () => {
     const b = writeBatch(db);
     SECTORES_INICIALES.forEach((name, i) => b.set(doc(collection(db, "sectors")), { name, order: i }));
@@ -809,6 +885,18 @@ app.addEventListener("change", (e) => {
   }
   if (el.dataset.change === "totalfilter") { state.totalFilter = el.value; render(); }
   if (el.dataset.change === "hidezero") { state.totalHideZero = el.checked; render(); }
+  if (el.dataset.change === "secprod") {
+    if (el.checked) state.sectorEdit.sel.add(el.value); else state.sectorEdit.sel.delete(el.value);
+    secRefresh();
+  }
+  if (el.dataset.change === "seccat") {
+    for (const r of $$(`.secitem[data-cat="${CSS.escape(el.dataset.cat)}"]`)) {
+      if (r.style.display === "none") continue;
+      const id = $("input", r).value;
+      if (el.checked) state.sectorEdit.sel.add(id); else state.sectorEdit.sel.delete(id);
+    }
+    secRefresh();
+  }
   if (el.dataset.change === "role") {
     const u = state.users.find((x) => x.id === el.dataset.uid);
     guard(async () => {
@@ -819,6 +907,7 @@ app.addEventListener("change", (e) => {
 });
 app.addEventListener("input", (e) => {
   if (e.target.dataset.input === "search") filterSector();
+  if (e.target.dataset.input === "searchsec") { state.sectorEdit.q = e.target.value; secFilter(); }
   if (e.target.dataset.input === "searchprod") {
     const q = norm(e.target.value);
     for (const row of $$("#prodlist .item")) row.style.display = !q || row.dataset.search.includes(q) ? "" : "none";

@@ -1,6 +1,6 @@
 // Service worker: permite instalar la app y abrirla sin señal.
 // Estrategia: red primero y caché como respaldo (así siempre ves la última versión).
-const CACHE = "stock-bar-v2";
+const CACHE = "stock-bar-v3";
 const SHELL = ["./", "index.html", "styles.css", "app.js", "firebase-config.js", "manifest.webmanifest", "icon.svg", "icon-192.png"];
 
 self.addEventListener("install", (e) => {
