@@ -81,12 +81,22 @@ en cada punto de almacenamiento del bar. Varias personas pueden contar al mismo 
 5. **Σ Stock total** muestra la suma en vivo.
 6. Al terminar, el encargado revisa y toca **Cerrar conteo**. Exportá el CSV si querés guardarlo aparte.
 
+## Envío automático a la planilla de Google
+Al cerrar un conteo, la app agrega en la **Hoja 1** de la planilla del dueño una columna nueva, con el nombre del conteo
+como título y el total de cada bebida en su fila. Se configura una sola vez desde **Admin → Planilla**, siguiendo los
+3 pasos que muestra la app: copiar el script, publicarlo como aplicación web y pegar la URL.
+- Si un conteo se reabre y se vuelve a cerrar, se reescribe su misma columna y no se duplica.
+- Las bebidas nuevas que no estén en la planilla se agregan al final como "Nuevo (app)".
+- La relación entre los nombres de la app y los de la planilla está en `planilla.gs` (lista `ALIAS`).
+- ⚠️ Esta función necesita las reglas actualizadas: volvé a pegar `firestore.rules` en Firebase → Firestore → Reglas → Publicar.
+
 ## Archivos
 | Archivo | Qué es |
 |---|---|
 | `index.html`, `styles.css`, `app.js` | La app |
 | `firebase-config.js` | **Lo único que tenés que editar** |
 | `firestore.rules` | Reglas de seguridad (se pegan en la consola de Firebase) |
+| `planilla.gs` | Script para la planilla de Google (la app lo copia con la clave ya puesta) |
 | `manifest.webmanifest`, `sw.js`, `icon*` | Para instalarla como app y abrirla sin señal |
 
 ## Costos
