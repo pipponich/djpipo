@@ -45,6 +45,11 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
+    // ---------- Configuración (planilla de Google): solo el encargado ----------
+    match /config/{id} {
+      allow read, write: if isAdmin();
+    }
+
     // ---------- Conteos ----------
     match /counts/{cid} {
       allow read: if isStaff();

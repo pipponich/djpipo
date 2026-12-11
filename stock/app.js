@@ -97,6 +97,8 @@ const state = {
   totalFilter: "",
   totalHideZero: false,
   authMode: "login",
+  sheetCfg: undefined, // config/sheet: { token, url }
+  sheetSending: false,
 };
 const isStaff = () => ["personal", "encargado"].includes(state.profile?.role);
 const isAdmin = () => state.profile?.role === "encargado";
@@ -109,6 +111,12 @@ const clearUnsubs = (arr) => { arr.forEach((u) => u()); arr.length = 0; };
 
 function listenBase() {
   clearUnsubs(baseUnsubs);
+  if (isAdmin()) {
+    baseUnsubs.push(onSnapshot(doc(db, "config", "sheet"), (snap) => {
+      state.sheetCfg = snap.exists() ? snap.data() : null;
+      render();
+    }, onListenErr));
+  }
   baseUnsubs.push(onSnapshot(query(collection(db, "sectors"), orderBy("order")), (snap) => {
     state.sectors = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
     render();
@@ -362,6 +370,10 @@ function viewCount({ cid }) {
         ? `<button class="btn danger" data-act="closecount" data-cid="${cid}">Cerrar conteo</button>`
         : `<button class="btn" data-act="reopencount" data-cid="${cid}">Reabrir</button>`) : ""}
     </div>
+    ${isAdmin() && c.status !== "abierto" && state.sheetCfg?.url ? `<div class="card row">
+      <div class="grow small">${c.sheetSentAt ? `✓ Enviado a la planilla ${fmtDate(c.sheetSentAt)} por ${esc(c.sheetSentBy)}` : `<span style="color:var(--warn)">Todavía no se envió a la planilla</span>`}</div>
+      <button class="btn sm" data-act="sheetsend" data-cid="${cid}" ${state.sheetSending ? "disabled" : ""}>${state.sheetSending ? "Enviando…" : c.sheetSentAt ? "Reenviar" : "Enviar a la planilla"}</button>
+    </div>` : ""}
     <h3>Sectores</h3>
     ${sectorCards || `<p class="muted">No hay sectores cargados.</p>`}`;
 }
@@ -489,13 +501,14 @@ function viewLog({ cid }) {
 function adminTabs(tab) {
   const pend = state.users.filter((u) => u.role === "pendiente").length;
   const t = (id, label) => `<a href="#/admin/${id}" class="${tab === id ? "active" : ""}">${label}</a>`;
-  return `<div class="tabs">${t("sectores", "Sectores")}${t("productos", "Productos")}${t("usuarios", `Usuarios${pend ? ` (${pend})` : ""}`)}</div>`;
+  return `<div class="tabs">${t("sectores", "Sectores")}${t("productos", "Productos")}${t("usuarios", `Usuarios${pend ? ` (${pend})` : ""}`)}${t("planilla", "Planilla")}</div>`;
 }
 
 function viewAdmin({ tab }) {
   if (!isAdmin()) return `<p class="muted">Solo el encargado puede ver esta sección.</p>`;
   if (tab === "productos") return adminTabs(tab) + viewAdminProducts();
   if (tab === "usuarios") return adminTabs(tab) + viewAdminUsers();
+  if (tab === "planilla") return adminTabs(tab) + viewAdminSheet();
   return adminTabs("sectores") + viewAdminSectors();
 }
 
@@ -635,6 +648,84 @@ function viewProduct({ pid }) {
     </form></div>`;
 }
 
+function viewAdminSheet() {
+  const cfg = state.sheetCfg;
+  if (cfg === undefined) return `<p class="muted center">Cargando…</p>`;
+  if (!cfg || !cfg.token) {
+    return `<div class="card"><h2>Enviar totales a la planilla de Google</h2>
+      <p class="muted">Al cerrar un conteo, la app agrega sola una columna con el total de cada bebida en la planilla del dueño.
+      Se configura una sola vez.</p>
+      <button class="btn primary" data-act="sheetinit">Empezar</button></div>`;
+  }
+  const ok = !!cfg.url;
+  return `<div class="card"><h2>Planilla de Google</h2>
+      <p>${ok ? `<span class="badge open">Conectada</span>` : `<span class="badge pend">Falta conectar</span>`}</p>
+      <p class="muted small">Al tocar <b>Cerrar conteo</b> se agrega una columna nueva a la derecha de la <b>Hoja 1</b>,
+      con el nombre del conteo como título y el total de cada bebida en su fila. Si reabrís y volvés a cerrar el mismo conteo,
+      se reescribe la misma columna (no se duplica). Las bebidas que no estén en la planilla se agregan al final como "Nuevo (app)".</p>
+    </div>
+    <div class="card"><h3>Paso 1 · Pegar el script en la planilla</h3>
+      <ol class="small" style="padding-left:18px;line-height:1.6">
+        <li>Tocá <b>Copiar script</b>.</li>
+        <li>Abrí la planilla en la compu → menú <b>Extensiones → Apps Script</b>.</li>
+        <li>Borrá todo lo que hay en el editor, pegá el script y tocá el ícono de guardar 💾.</li>
+      </ol>
+      <button class="btn" data-act="sheetcopy">📋 Copiar script</button>
+      <details style="margin-top:10px"><summary class="muted small">Si no se copia, tocá acá y copialo a mano</summary>
+        <textarea id="sheetcode" rows="6" readonly style="font-family:monospace;font-size:12px;margin-top:6px" placeholder="Tocá Copiar script para generarlo"></textarea></details>
+    </div>
+    <div class="card"><h3>Paso 2 · Publicarlo</h3>
+      <ol class="small" style="padding-left:18px;line-height:1.6">
+        <li>En Apps Script: botón azul <b>Implementar → Nueva implementación</b>.</li>
+        <li>En el engranaje ⚙ de "Seleccionar tipo" elegí <b>Aplicación web</b>.</li>
+        <li><b>Ejecutar como:</b> Yo · <b>Quién tiene acceso:</b> Cualquier usuario → <b>Implementar</b>.</li>
+        <li>Google pide permiso: <b>Autorizar acceso</b> → tu cuenta → si aparece "Google no verificó esta app": <b>Configuración avanzada → Ir a … (no seguro)</b> → <b>Permitir</b>. Es tu propio script.</li>
+        <li>Copiá la <b>URL de la aplicación web</b> (termina en <code>/exec</code>).</li>
+      </ol>
+    </div>
+    <div class="card"><h3>Paso 3 · Pegar la URL acá</h3>
+      <form data-form="sheeturl">
+        <input name="url" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(cfg.url || "")}" required>
+        <div class="row" style="margin-top:10px">
+          <button class="btn primary">Guardar</button>
+          ${ok ? `<button type="button" class="btn" data-act="sheettest">Probar conexión</button>` : ""}
+        </div>
+      </form>
+    </div>`;
+}
+
+async function postToSheet(payload) {
+  const cfg = state.sheetCfg;
+  if (!cfg?.url) throw new Error("La planilla no está configurada (Admin → Planilla).");
+  if (!navigator.onLine) throw new Error("Sin conexión. Probá de nuevo cuando vuelva la señal.");
+  let res;
+  try {
+    // text/plain evita el "preflight" CORS, que Apps Script no admite
+    res = await fetch(cfg.url, { method: "POST", body: JSON.stringify({ token: cfg.token, ...payload }) });
+  } catch (e) {
+    throw new Error("No se pudo conectar con la planilla. Revisá que la URL sea la de la aplicación web y que el acceso sea 'Cualquier usuario'.");
+  }
+  let data;
+  try { data = await res.json(); } catch (e) { throw new Error("La planilla respondió algo inesperado. Revisá la URL (tiene que terminar en /exec)."); }
+  if (!data.ok) throw new Error("Planilla: " + (data.error || "error desconocido"));
+  return data;
+}
+
+async function sendToSheet(cid) {
+  const c = state.counts.get(cid);
+  if (state.entriesCid !== cid || !state.entriesReady) throw new Error("Esperá a que cargue el conteo y probá de nuevo.");
+  const { m, prods } = computeTotals();
+  const items = prods.map((p) => ({ name: p.name, total: round2(Object.values(m.get(p.id) || {}).reduce((a, b) => a + b, 0)) }));
+  state.sheetSending = true; render();
+  try {
+    const r = await postToSheet({ countId: cid, header: c.name, items });
+    await updateDoc(doc(db, "counts", cid), { sheetSentAt: serverTimestamp(), sheetSentBy: myName() });
+    toast(`Planilla actualizada: ${r.filas} bebidas${r.nuevos?.length ? ` · ${r.nuevos.length} nueva(s) agregada(s) al final` : ""}`);
+  } finally {
+    state.sheetSending = false; render();
+  }
+}
+
 function viewAdminUsers() {
   const roles = { pendiente: "Pendiente", personal: "Personal", encargado: "Encargado" };
   const list = state.users.map((u) => `<div class="list-row"><div class="grow">
@@ -708,6 +799,10 @@ const actions = {
     if (!confirm("¿Cerrar el conteo? Nadie podrá modificar cantidades (el encargado puede reabrirlo).")) return;
     await updateDoc(doc(db, "counts", el.dataset.cid), { status: "cerrado", closedAt: serverTimestamp(), closedBy: myName() });
     toast("Conteo cerrado");
+    if (state.sheetCfg?.url) {
+      try { await sendToSheet(el.dataset.cid); }
+      catch (e) { toast(e.message + " Podés reintentar con 'Enviar a la planilla'.", true); }
+    }
   }),
   reopencount: (el) => guard(async () => {
     if (!confirm("¿Reabrir el conteo para modificarlo?")) return;
@@ -753,6 +848,23 @@ const actions = {
     state.sectorEdit = null;
     location.hash = el.dataset.back;
   }),
+  sheetinit: () => guard(async () => {
+    const token = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now()).replace(/-/g, "");
+    await setDoc(doc(db, "config", "sheet"), { token, url: "", createdBy: myName() });
+  }),
+  sheetcopy: () => guard(async () => {
+    const res = await fetch("planilla.gs", { cache: "no-store" });
+    const code = (await res.text()).replace("__TOKEN__", state.sheetCfg.token);
+    const ta = $("#sheetcode");
+    if (ta) ta.value = code;
+    try { await navigator.clipboard.writeText(code); toast("Script copiado. Pegalo en Apps Script."); }
+    catch (e) { ta?.closest("details")?.setAttribute("open", ""); ta?.select(); toast("Copialo a mano desde el cuadro de texto", true); }
+  }),
+  sheettest: () => guard(async () => {
+    const r = await postToSheet({ ping: true });
+    toast(`Conexión OK · pestaña "${r.hoja}" con ${r.filas} filas`);
+  }),
+  sheetsend: (el) => guard(() => sendToSheet(el.dataset.cid)),
   seedsectors: () => guard(async () => {
     const b = writeBatch(db);
     SECTORES_INICIALES.forEach((name, i) => b.set(doc(collection(db, "sectors")), { name, order: i }));
@@ -816,6 +928,12 @@ const forms = {
     await updateProfile(cred.user, { displayName: name });
     await setDoc(doc(db, "users", cred.user.uid), { name, email: cred.user.email, role: "pendiente", createdAt: serverTimestamp() });
     state.authMode = "login";
+  },
+  sheeturl: async (f) => {
+    const url = f.url.value.trim();
+    if (!/^https:\/\/script\.google(usercontent)?\.com\/.+/.test(url)) { toast("La URL tiene que empezar con https://script.google.com/…", true); return; }
+    await updateDoc(doc(db, "config", "sheet"), { url });
+    toast("URL guardada. Tocá 'Probar conexión'.");
   },
   addsector: async (f) => {
     const name = f.name.value.trim();
