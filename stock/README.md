@@ -18,6 +18,10 @@ en cada punto de almacenamiento del bar. Varias personas pueden contar al mismo 
 - **Registro de cambios** (trazabilidad): cada carga queda registrada con usuario, fecha y hora, valor anterior y valor nuevo.
   **No se puede modificar ni borrar**, tampoco el encargado. Se puede exportar a CSV.
 - **Cerrar conteo**: al cerrarlo nadie puede modificar las cantidades. El encargado puede reabrirlo y la reapertura queda registrada.
+- **Movimientos**: registro de traspasos entre sectores, por ejemplo del Depósito a la Barra VIP a mitad de la noche.
+  Cualquier usuario habilitado elige desde dónde, hacia dónde y las cantidades de uno o varios productos. Queda registrado
+  con su nombre y la hora, y funciona sin señal. Es solo un registro: no modifica los conteos. Los movimientos no se borran,
+  pero el encargado puede **anular** uno cargado por error, indicando el motivo. Se puede exportar a CSV.
 - **Usuarios con contraseña** y 3 roles:
   | Rol | Puede |
   |---|---|
