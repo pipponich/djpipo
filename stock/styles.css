@@ -106,3 +106,10 @@ tr.catrow td { background: var(--bg); color: var(--muted); font-size: 12px; text
 
 .log { font-size: 13px; }
 .log .list-row { padding: 6px 0; }
+
+/* Celulares: los botones de navegación pasan a una segunda fila para que entren todos */
+@media (max-width: 560px) {
+  .topbar { flex-wrap: wrap; row-gap: 8px; }
+  .nav { order: 3; width: 100%; margin-left: 0; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; }
+  .nav .btn { width: 100%; padding: 6px 4px; }
+}

@@ -99,6 +99,9 @@ const state = {
   authMode: "login",
   sheetCfg: undefined, // config/sheet: { token, url }
   sheetSending: false,
+  movements: [],
+  movReady: false,
+  movDraft: null, // { from, to, qty: {pid: n}, note, q }
 };
 const isStaff = () => ["personal", "encargado"].includes(state.profile?.role);
 const isAdmin = () => state.profile?.role === "encargado";
@@ -194,6 +197,7 @@ function currentRoute() {
     if (p[1] === "sector" && p[2]) return { name: "sectoredit", sid: p[2], back: p[3] || "" };
     return { name: "admin", tab: p[1] || "sectores" };
   }
+  if (p[0] === "mov") return p[1] === "nuevo" ? { name: "movnew" } : { name: "movlist" };
   return { name: "home" };
 }
 
@@ -201,12 +205,21 @@ function route() {
   clearUnsubs(routeUnsubs);
   const r = currentRoute();
   if (r.name !== "sectoredit") state.sectorEdit = null;
+  if (r.name !== "movnew") state.movDraft = null;
   if (isStaff()) {
     if (r.cid) listenEntries(r.cid);
     if (r.name === "log") {
       state.log = [];
       routeUnsubs.push(onSnapshot(query(collection(db, "counts", r.cid, "log"), orderBy("at", "desc"), limit(500)), (snap) => {
         state.log = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        render();
+      }, onListenErr));
+    }
+    if (r.name === "movlist") {
+      state.movReady = false;
+      routeUnsubs.push(onSnapshot(query(collection(db, "movements"), orderBy("at", "desc"), limit(300)), (snap) => {
+        state.movements = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        state.movReady = true;
         render();
       }, onListenErr));
     }
@@ -234,11 +247,12 @@ function render() {
   if (state.profile === undefined) return (app.innerHTML = `<p class="muted center">Cargando perfil…</p>`);
   if (!isStaff()) return (app.innerHTML = viewPending());
   const r = currentRoute();
-  const views = { home: viewHome, count: viewCount, sector: viewSector, total: viewTotal, log: viewLog, admin: viewAdmin, product: viewProduct, sectoredit: viewSectorEdit };
+  const views = { movlist: viewMovList, movnew: viewMovNew, home: viewHome, count: viewCount, sector: viewSector, total: viewTotal, log: viewLog, admin: viewAdmin, product: viewProduct, sectoredit: viewSectorEdit };
   // Conservar texto de búsqueda en la vista de sector
   const search = $("#search")?.value;
   app.innerHTML = views[r.name](r);
   if (r.name === "sectoredit" && state.sectorEdit) { secRefresh(); secFilter(); }
+  if (r.name === "movnew") movRefresh();
   if (r.name === "sector") {
     if (search) { $("#search").value = search; filterSector(); }
     patchSector();
@@ -254,6 +268,7 @@ function renderNav() {
   const pend = state.users.filter((u) => u.role === "pendiente").length;
   nav.innerHTML = `
     <a class="btn sm ghost" href="#/">Conteos</a>
+    <a class="btn sm ghost" href="#/mov">Movimientos</a>
     ${isAdmin() ? `<a class="btn sm ghost" href="#/admin/sectores">Admin${pend ? ` <span class="badge pend">${pend}</span>` : ""}</a>` : ""}
     <button class="btn sm ghost" data-act="logout" title="${esc(state.authUser.email)}">Salir</button>`;
 }
@@ -648,6 +663,96 @@ function viewProduct({ pid }) {
     </form></div>`;
 }
 
+// ---------- Movimientos entre sectores ----------
+const sectorName = (id) => state.sectors.find((s) => s.id === id)?.name || "(sector borrado)";
+const productName = (id) => state.products.get(id)?.name || "(producto borrado)";
+
+function viewMovList() {
+  if (!state.movReady) return `<p class="muted center">Cargando movimientos…</p>`;
+  const today = new Date().toDateString();
+  let lastDay = null;
+  const rows = state.movements.map((m) => {
+    const d = toDate(m.at);
+    const day = d ? d.toLocaleDateString("es-AR", { weekday: "long", day: "2-digit", month: "2-digit" }) : "Pendiente de sincronizar";
+    const head = day !== lastDay ? `<div class="cat">${esc(d && d.toDateString() === today ? "Hoy" : day)}</div>` : "";
+    lastDay = day;
+    const items = (m.items || []).map((it) => `${fmt(it.qty)} × ${esc(productName(it.productId))}`).join("<br>");
+    return `${head}<div class="card" style="padding:12px;${m.voided ? "opacity:.55" : ""}">
+      <div class="row"><b style="${m.voided ? "text-decoration:line-through" : ""}">${esc(sectorName(m.fromSectorId))} → ${esc(sectorName(m.toSectorId))}</b>
+        <span class="spacer"></span><span class="muted small">${d ? fmtTime(m.at) : "⏳"}</span></div>
+      <div class="small" style="margin:6px 0;${m.voided ? "text-decoration:line-through" : ""}">${items}</div>
+      <div class="muted small">por ${esc(m.by)}${m.note ? ` · “${esc(m.note)}”` : ""}</div>
+      ${m.voided ? `<div class="small" style="color:var(--danger);margin-top:4px">Anulado por ${esc(m.voidedBy)}: ${esc(m.voidReason)}</div>`
+        : isAdmin() ? `<div style="margin-top:6px"><button class="btn sm danger" data-act="movvoid" data-id="${m.id}">Anular</button></div>` : ""}
+    </div>`;
+  }).join("");
+  return `<div class="row"><h1 style="margin:0">Movimientos</h1><span class="spacer"></span>
+      <a class="btn primary" href="#/mov/nuevo">＋ Nuevo</a></div>
+    <p class="muted small">Traspasos de mercadería entre sectores (por ejemplo, del Depósito a la Barra VIP). Es un registro: no modifica los conteos.</p>
+    <div class="row" style="margin-bottom:10px"><button class="btn sm" data-act="movcsv">⬇ Exportar CSV</button></div>
+    ${rows || `<p class="muted">Todavía no hay movimientos.</p>`}`;
+}
+
+function movDraft() {
+  if (!state.movDraft) {
+    const dep = state.sectors.find((s) => norm(s.name).includes("deposito"));
+    state.movDraft = { from: dep?.id || state.sectors[0]?.id || "", to: "", qty: {}, note: "", q: "", all: false };
+  }
+  return state.movDraft;
+}
+function movProducts(dr) {
+  const list = [...state.products.values()].filter((p) => p.active !== false && (dr.all || (p.sectorIds || []).includes(dr.from)));
+  return groupByCat(list);
+}
+function viewMovNew() {
+  if (!state.sectors.length) return `<p class="muted center">Cargando…</p>`;
+  const dr = movDraft();
+  const opts = (sel, skip) => state.sectors.filter((s) => s.id !== skip)
+    .map((s) => `<option value="${s.id}" ${s.id === sel ? "selected" : ""}>${esc(s.name)}</option>`).join("");
+  let list = "";
+  for (const [cat, ps] of movProducts(dr)) {
+    list += `<div class="cat movcat">${esc(cat)}</div>`;
+    list += ps.map((p) => `<div class="item movitem" data-pid="${p.id}" data-search="${esc(norm(p.name + " " + cat))}">
+        <div class="name"><b>${esc(p.name)}</b><small>${esc(p.presentation || "")}</small></div>
+        <div class="qty">
+          <button class="btn" data-act="movdec" aria-label="Restar 1">−</button>
+          <input inputmode="decimal" placeholder="0" data-movqty value="${dr.qty[p.id] ? String(dr.qty[p.id]).replace(".", ",") : ""}" aria-label="Cantidad ${esc(p.name)}">
+          <button class="btn" data-act="movinc" aria-label="Sumar 1">+</button>
+        </div></div>`).join("");
+  }
+  return `<a href="#/mov" class="muted small">← Movimientos</a>
+    <h1 style="margin-top:8px">Nuevo movimiento</h1>
+    <div class="card">
+      <div class="row" style="align-items:flex-end">
+        <div style="flex:1;min-width:130px"><label style="margin-top:0">Desde</label><select data-change="movfrom">${opts(dr.from)}</select></div>
+        <button class="btn" data-act="movswap" title="Invertir" aria-label="Invertir origen y destino">⇄</button>
+        <div style="flex:1;min-width:130px"><label style="margin-top:0">Hacia</label><select data-change="movto">
+          <option value="">Elegí…</option>${opts(dr.to, dr.from)}</select></div>
+      </div>
+      <label>Nota (opcional)</label><input data-input="movnote" value="${esc(dr.note)}" placeholder="Ej: reposición para el VIP">
+    </div>
+    <input type="search" placeholder="Buscar producto…" data-input="movsearch" value="${esc(dr.q)}" style="margin-bottom:6px">
+    <label class="row small" style="margin:0 0 6px;color:var(--muted)"><input type="checkbox" data-change="movall" style="width:auto" ${dr.all ? "checked" : ""}>
+      Mostrar todos los productos (no solo los de ${esc(sectorName(dr.from))})</label>
+    <div id="movlist">${list || `<p class="muted">No hay productos en este sector.</p>`}</div>
+    <button class="btn primary fab" data-act="movsave" id="movsave">Registrar</button>`;
+}
+function movRefresh() {
+  const dr = state.movDraft;
+  if (!dr) return;
+  const n = Object.values(dr.qty).filter((v) => v > 0).length;
+  const b = $("#movsave");
+  if (b) b.textContent = n ? `Registrar (${n} producto${n > 1 ? "s" : ""})` : "Registrar";
+  for (const row of $$(".movitem")) row.classList.toggle("done", (dr.qty[row.dataset.pid] || 0) > 0);
+  const q = norm(dr.q);
+  for (const row of $$(".movitem")) row.style.display = !q || row.dataset.search.includes(q) ? "" : "none";
+  for (const c of $$(".movcat")) {
+    let n2 = c.nextElementSibling, any = false;
+    while (n2 && n2.classList.contains("movitem")) { if (n2.style.display !== "none") any = true; n2 = n2.nextElementSibling; }
+    c.style.display = any ? "" : "none";
+  }
+}
+
 function viewAdminSheet() {
   const cfg = state.sheetCfg;
   if (cfg === undefined) return `<p class="muted center">Cargando…</p>`;
@@ -848,6 +953,49 @@ const actions = {
     state.sectorEdit = null;
     location.hash = el.dataset.back;
   }),
+  movinc: (el) => movStep(el, 1),
+  movdec: (el) => movStep(el, -1),
+  movswap: () => {
+    const dr = state.movDraft;
+    if (!dr.to) { toast("Elegí primero el destino", true); return; }
+    [dr.from, dr.to] = [dr.to, dr.from];
+    render();
+  },
+  movsave: () => guard(async () => {
+    const dr = state.movDraft;
+    const items = Object.entries(dr.qty).filter(([, v]) => v > 0).map(([productId, qty]) => ({ productId, qty }));
+    if (!dr.from || !dr.to) { toast("Elegí desde qué sector y hacia cuál", true); return; }
+    if (dr.from === dr.to) { toast("El origen y el destino tienen que ser distintos", true); return; }
+    if (!items.length) { toast("Cargá la cantidad de al menos un producto", true); return; }
+    const resumen = items.map((it) => `• ${fmt(it.qty)} × ${productName(it.productId)}`).join("\n");
+    if (!confirm(`¿Registrar movimiento?\n\n${sectorName(dr.from)} → ${sectorName(dr.to)}\n${resumen}`)) return;
+    const ref = doc(collection(db, "movements"));
+    // No esperamos al servidor: funciona sin señal y se sincroniza después.
+    setDoc(ref, {
+      fromSectorId: dr.from, toSectorId: dr.to, items, note: dr.note.trim(),
+      uid: state.authUser.uid, by: myName(), at: serverTimestamp(), voided: false,
+    }).catch((e) => { console.error(e); toast(errMsg(e), true); });
+    toast("Movimiento registrado");
+    state.movDraft = null;
+    location.hash = "#/mov";
+  }),
+  movvoid: (el) => guard(async () => {
+    const m = state.movements.find((x) => x.id === el.dataset.id);
+    const reason = prompt(`Anular el movimiento ${sectorName(m.fromSectorId)} → ${sectorName(m.toSectorId)}.\nMotivo:`);
+    if (!reason || !reason.trim()) return;
+    await updateDoc(doc(db, "movements", m.id), { voided: true, voidedBy: myName(), voidedAt: serverTimestamp(), voidReason: reason.trim() });
+    toast("Movimiento anulado");
+  }),
+  movcsv: () => {
+    const rows = [["Fecha y hora", "Desde", "Hacia", "Producto", "Cantidad", "Usuario", "Nota", "Anulado", "Motivo anulación"]];
+    for (const m of [...state.movements].reverse()) {
+      for (const it of m.items || []) {
+        rows.push([fmtDate(m.at), sectorName(m.fromSectorId), sectorName(m.toSectorId), productName(it.productId), it.qty,
+          m.by, m.note || "", m.voided ? "SÍ" : "", m.voidReason || ""]);
+      }
+    }
+    downloadCSV("Movimientos de stock", rows);
+  },
   sheetinit: () => guard(async () => {
     const token = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2) + Date.now()).replace(/-/g, "");
     await setDoc(doc(db, "config", "sheet"), { token, url: "", createdBy: myName() });
@@ -906,6 +1054,15 @@ function swapSectors(i, j) {
     state.sectors.forEach((s, k) => { if (k !== i && k !== j && s.order !== k) batch.update(doc(db, "sectors", s.id), { order: k }); });
     await batch.commit();
   });
+}
+
+function movStep(el, delta) {
+  const row = el.closest(".movitem");
+  const dr = state.movDraft;
+  const v = round2(Math.max(0, (dr.qty[row.dataset.pid] || 0) + delta));
+  if (v) dr.qty[row.dataset.pid] = v; else delete dr.qty[row.dataset.pid];
+  $("input[data-movqty]", row).value = v ? String(v).replace(".", ",") : "";
+  movRefresh();
 }
 
 function qtyButton(el, delta) {
@@ -1003,6 +1160,21 @@ app.addEventListener("change", (e) => {
   }
   if (el.dataset.change === "totalfilter") { state.totalFilter = el.value; render(); }
   if (el.dataset.change === "hidezero") { state.totalHideZero = el.checked; render(); }
+  if (el.matches("input[data-movqty]")) {
+    const pid = el.closest(".movitem").dataset.pid;
+    const v = parseQty(el.value);
+    if (Number.isNaN(v)) { toast("Cantidad no válida", true); el.value = state.movDraft.qty[pid] ? String(state.movDraft.qty[pid]).replace(".", ",") : ""; return; }
+    if (v) state.movDraft.qty[pid] = v; else delete state.movDraft.qty[pid];
+    movRefresh();
+    return;
+  }
+  if (el.dataset.change === "movfrom") {
+    state.movDraft.from = el.value;
+    if (state.movDraft.to === el.value) state.movDraft.to = "";
+    render();
+  }
+  if (el.dataset.change === "movto") state.movDraft.to = el.value;
+  if (el.dataset.change === "movall") { state.movDraft.all = el.checked; render(); }
   if (el.dataset.change === "secprod") {
     if (el.checked) state.sectorEdit.sel.add(el.value); else state.sectorEdit.sel.delete(el.value);
     secRefresh();
@@ -1025,6 +1197,8 @@ app.addEventListener("change", (e) => {
 });
 app.addEventListener("input", (e) => {
   if (e.target.dataset.input === "search") filterSector();
+  if (e.target.dataset.input === "movsearch") { state.movDraft.q = e.target.value; movRefresh(); }
+  if (e.target.dataset.input === "movnote") state.movDraft.note = e.target.value;
   if (e.target.dataset.input === "searchsec") { state.sectorEdit.q = e.target.value; secFilter(); }
   if (e.target.dataset.input === "searchprod") {
     const q = norm(e.target.value);
@@ -1041,7 +1215,7 @@ app.addEventListener("keydown", (e) => {
     if (next) next.focus();
   }
 });
-app.addEventListener("focusin", (e) => { if (e.target.matches("input[data-qty]")) e.target.select(); });
+app.addEventListener("focusin", (e) => { if (e.target.matches("input[data-qty], input[data-movqty]")) e.target.select(); });
 
 // Indicador de conexión
 function updateNet() {

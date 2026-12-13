@@ -50,6 +50,27 @@ service cloud.firestore {
       allow read, write: if isAdmin();
     }
 
+    // ---------- Movimientos entre sectores (registro) ----------
+    match /movements/{mid} {
+      allow read: if isStaff();
+      // Cualquier usuario habilitado registra un traspaso a su nombre
+      allow create: if isStaff()
+                    && request.resource.data.uid == request.auth.uid
+                    && request.resource.data.fromSectorId is string
+                    && request.resource.data.toSectorId is string
+                    && request.resource.data.fromSectorId != request.resource.data.toSectorId
+                    && request.resource.data.items is list
+                    && request.resource.data.items.size() > 0
+                    && request.resource.data.items.size() <= 100
+                    && request.resource.data.voided == false;
+      // No se borran: el encargado solo puede anularlos (con motivo)
+      allow update: if isAdmin()
+                    && request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['voided', 'voidedBy', 'voidedAt', 'voidReason'])
+                    && request.resource.data.voided == true;
+      allow delete: if false;
+    }
+
     // ---------- Conteos ----------
     match /counts/{cid} {
       allow read: if isStaff();
